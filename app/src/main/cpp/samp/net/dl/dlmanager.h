@@ -35,6 +35,7 @@ static const size_t DL_MAX_REDIRECTS       = 3;
 static const uint32_t DL_HTTP_STALL_MS     = 15000; // no bytes for this long => fail
 static const uint32_t DL_CONNECT_TIMEOUT_MS= 8000;
 static const uint32_t DL_URL_WAIT_MS       = 10000; // wait for RPC 183 after request
+static const uint32_t DL_URL_RETRY_BACKOFF_MS = 2000; // re-claim delay after RPC 183 arg 0/5/unknown
 static const int      DL_MAX_ATTEMPTS      = 4;
 static const int16_t  DL_VIRT_MIN          = 18631; // safe internal CModelInfo range
 static const int16_t  DL_VIRT_MAX          = 19999;
@@ -71,6 +72,15 @@ struct DLFileTask {
     bool     failed{false};
     uint32_t generation{0};   // model-list generation that created this task
     std::string lastError;    // last failure reason, surfaced to the UI
+
+    // RPC 183 answered without a URL (arg 0 = abort, arg 5 / unknown kind):
+    // wakes the worker out of its URL wait instead of burning DL_URL_WAIT_MS.
+    // urlErrorAbort (arg 0 only) means the retry must not burn an attempt.
+    std::string urlError;
+    bool     urlErrorAbort{false};
+    // Retry backoff gate: do not re-claim this task before this tick
+    // (GetCurrentTick()). Set on RPC 183 arg 0/5/unknown answers.
+    uint32_t retryNotBeforeTick{0};
 
     // Skip-fetch fast path: if attempts>0 and url was already obtained we keep it.
     bool     haveUrl() const { return !url.empty(); }
@@ -154,6 +164,9 @@ private:
     void WorkerLoop();
     // Returns true and fills outBytes on success. On failure sets outError.
     bool FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::string& outError);
+    // URL host rewrite (samp-mobile ArtworkCore): loopback / private-IP hosts
+    // in a download URL are rewritten to the connected server's IP.
+    std::string RewriteDownloadUrl(const std::string& url);
 
     // cache validation without deleting a file another worker owns
     bool ValidateOrPurge(const std::string& path, uint32_t crc, uint32_t expectedSize);
@@ -192,6 +205,13 @@ private:
     // RPC outbox: workers/callbacks must not touch RakClient, only push here.
     // ProcessTick() drains it on the game thread.
     std::deque<std::pair<uint32_t, bool>> m_rpcOutbox; // (crc, isDff)
+    // Single in-flight URL request: the server keeps one requested-file slot
+    // per player, so only one RPC 181/182 may be outstanding at a time.
+    // Set when ProcessRpcOutbox sends a request; cleared when the matching
+    // RPC 183 arrives (OnModelFile) or the waiting worker times out.
+    bool     m_waitingForUrl{false};
+    uint32_t m_waitingUrlCrc{0};
+    bool     m_waitingUrlIsDff{false};
     std::atomic<bool> m_bFinishRequested{false};
     // Set once we have actually transmitted RPC 184; used to re-arm if a late 179 arrives.
     bool m_bFinishSent{false};

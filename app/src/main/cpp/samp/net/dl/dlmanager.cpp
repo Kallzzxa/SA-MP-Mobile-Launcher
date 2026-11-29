@@ -146,6 +146,137 @@ static bool ParseHttpUrl(const std::string& url, ParsedUrl& out) {
     return !out.host.empty();
 }
 
+// ---------------------------------------------------------------------------
+// Download-URL host rewrite. Mirrors samp-mobile's ArtworkCore
+// rewriteLoopbackUrl + rewritePrivateHostToServer, adapted to this tree's
+// ParsedUrl-free string surgery (same as B: operate on the URL string).
+//
+// Why: a server behind NAT/WSL often hands out URLs pointing at its own
+// loopback or LAN address (127.0.0.1 / 192.168.x.x), which the phone cannot
+// reach ("connect refused"). Those hosts are rewritten to the server IP the
+// client is actually connected to (m_serverIp).
+//
+// Semantics mirror B exactly:
+//  * loopback host (127.0.0.1, 0.0.0.0, localhost, ::1) -> server host,
+//    original port kept, no port condition;
+//  * private IPv4 host (0/8, 127/8, 10/8, 172.16/12, 192.168/16, 169.254/16)
+//    -> server host, but ONLY when the URL carries an explicit port equal to
+//    the connected server port (the 0.3DL HTTP server listens on the game
+//    port), so a genuine LAN CDN on another port is never hijacked;
+//  * never rewrite when the connected server host itself is loopback/empty
+//    (then loopback URLs already work), and never touch URLs with userinfo.
+// ---------------------------------------------------------------------------
+static bool IsLoopbackHost(const std::string& host) {
+    return host == "127.0.0.1" || host == "0.0.0.0" ||
+           host == "localhost" || host == "::1";
+}
+
+static bool IsPrivateOrLoopbackIpv4(const std::string& host) {
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    char trailing = '\0';
+    if (std::sscanf(host.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &trailing) != 4) {
+        return false;
+    }
+    if (a > 255 || b > 255 || c > 255 || d > 255) {
+        return false;
+    }
+    if (a == 0 || a == 127 || a == 10) return true;
+    if (a == 172 && b >= 16 && b <= 31) return true;
+    if (a == 192 && b == 168) return true;
+    if (a == 169 && b == 254) return true;
+    return false;
+}
+
+static bool IsSafeHttpUrl(const std::string& url) {
+    if (url.size() < 8 || url.size() > DL_MAX_URL_BYTES) return false;
+    const bool isHttp = url.compare(0, 7, "http://") == 0;
+    const bool isHttps = url.compare(0, 8, "https://") == 0;
+    if (!isHttp && !isHttps) return false;
+    for (char ch : url) {
+        const unsigned char uc = static_cast<unsigned char>(ch);
+        if (uc <= 0x20 || uc >= 0x7F) return false;
+    }
+    return true;
+}
+
+static std::string RewriteLoopbackUrl(const std::string& url,
+                                      const std::string& serverHost) {
+    if (serverHost.empty() || IsLoopbackHost(serverHost) || !IsSafeHttpUrl(url)) {
+        return url;
+    }
+    const size_t schemeEnd = url.find("://");
+    if (schemeEnd == std::string::npos) return url;
+    const size_t hostStart = schemeEnd + 3;
+    size_t authorityEnd = url.find('/', hostStart);
+    if (authorityEnd == std::string::npos) authorityEnd = url.size();
+    const std::string authority = url.substr(hostStart, authorityEnd - hostStart);
+    // Ignore URLs with userinfo '@'
+    if (authority.find('@') != std::string::npos) return url;
+    std::string host = authority;
+    std::string portPart;
+    const size_t colon = authority.rfind(':');
+    if (colon != std::string::npos && authority.find(']') == std::string::npos) {
+        host = authority.substr(0, colon);
+        portPart = authority.substr(colon);
+    }
+    if (!IsLoopbackHost(host)) return url;
+    return url.substr(0, hostStart) + serverHost + portPart + url.substr(authorityEnd);
+}
+
+static std::string RewritePrivateHostToServer(const std::string& url,
+                                              const std::string& serverHost,
+                                              int serverPort) {
+    std::string out = RewriteLoopbackUrl(url, serverHost);
+    if (serverHost.empty() || IsLoopbackHost(serverHost) ||
+        serverPort <= 0 || serverPort > 65535 || !IsSafeHttpUrl(out)) {
+        return out;
+    }
+    const size_t schemeEnd = out.find("://");
+    if (schemeEnd == std::string::npos) return out;
+    const size_t hostStart = schemeEnd + 3;
+    size_t authorityEnd = out.find('/', hostStart);
+    if (authorityEnd == std::string::npos) authorityEnd = out.size();
+    const std::string authority = out.substr(hostStart, authorityEnd - hostStart);
+    if (authority.find('@') != std::string::npos ||
+        authority.find(']') != std::string::npos) {
+        return out;
+    }
+    const size_t colon = authority.rfind(':');
+    if (colon == std::string::npos) return out;
+    const std::string host = authority.substr(0, colon);
+    const std::string portStr = authority.substr(colon + 1);
+    if (portStr.empty() || host == serverHost) return out;
+    unsigned long parsedPort = 0;
+    for (char ch : portStr) {
+        if (ch < '0' || ch > '9') return out;
+        parsedPort = parsedPort * 10ul + static_cast<unsigned long>(ch - '0');
+        if (parsedPort > 65535ul) return out;
+    }
+    if (static_cast<int>(parsedPort) != serverPort) return out;
+    if (!IsPrivateOrLoopbackIpv4(host)) return out;
+    return out.substr(0, hostStart) + serverHost + ":" + portStr +
+           out.substr(authorityEnd);
+}
+
+std::string DLManager::RewriteDownloadUrl(const std::string& url) {
+    std::string serverIp;
+    int serverPort = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        serverIp = m_serverIp;
+        serverPort = m_serverPort;
+    }
+    const std::string rewritten = RewritePrivateHostToServer(url, serverIp, serverPort);
+    if (rewritten != url) {
+        // Log hosts only, never the full URL (it may carry a path/query).
+        ParsedUrl before, after;
+        const std::string fromHost = ParseHttpUrl(url, before) ? before.host : "?";
+        const std::string toHost = ParseHttpUrl(rewritten, after) ? after.host : "?";
+        FLog("dl: download host rewritten %s -> %s", fromHost.c_str(), toHost.c_str());
+    }
+    return rewritten;
+}
+
 DLManager& DLManager::Instance() {
     static DLManager s_instance;
     return s_instance;
@@ -238,6 +369,9 @@ void DLManager::Reset() {
     m_knownKey.clear();
     m_taskIndex.clear();
     m_rpcOutbox.clear();
+    m_waitingForUrl = false;
+    m_waitingUrlCrc = 0;
+    m_waitingUrlIsDff = false;
     m_networkToVirtual.clear();
     m_virtualToNetwork.clear();
     m_nextVirtualId = DL_VIRT_MIN;
@@ -298,6 +432,9 @@ void DLManager::ResetModelList() {
         m_knownKey.clear();
         m_taskIndex.clear();
         m_rpcOutbox.clear();
+        m_waitingForUrl = false;
+        m_waitingUrlCrc = 0;
+        m_waitingUrlIsDff = false;
         m_networkToVirtual.clear();
         m_virtualToNetwork.clear();
         m_nextVirtualId = DL_VIRT_MIN;
@@ -848,7 +985,7 @@ void DLManager::OnModelFile(RPCParameters* rpcParams) {
     int byteLength = bitLength / 8;
 
     RakNet::BitStream bs(data, byteLength, false);
-    uint8_t  arg = 0;        // 6 = HTTP transport, 5 = server error/reject
+    uint8_t  arg = 0;        // 0 = abort, 1/2 = in-band, 5 = unknown kind, 6 = HTTP URL
     uint8_t  fileType = 0;   // 1 = DFF, 2 = TXD
     uint32_t fileChecksum = 0;
     uint8_t  urlLen = 0;
@@ -859,13 +996,68 @@ void DLManager::OnModelFile(RPCParameters* rpcParams) {
 
     const bool isDff = (fileType == 1);
 
-    if (arg == 5) {
+    // TODO: arg 1/2 carry in-band download data (the server streams the file
+    // inside RPC 183 instead of sending a URL). Not implemented yet — ignored
+    // exactly as before; the waiting worker times out and retries via URL.
+    if (arg == 1 || arg == 2) return;
+
+    // Any other 183 answering our outstanding URL request frees the single
+    // URL-request slot (rank 4): the server has responded, so the next file
+    // may be requested.
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_waitingForUrl && m_waitingUrlCrc == fileChecksum &&
+            m_waitingUrlIsDff == isDff) {
+            m_waitingForUrl = false;
+        }
+    }
+
+    if (arg == 0) {
+        // Abort: the server cancelled this file. Cancel the worker's current
+        // attempt and leave the task retryable with backoff — never
+        // permanent-fail, and never burn an attempt for the server's decision.
         std::lock_guard<std::mutex> lock(m_mutex);
         for (auto& t : m_tasks) {
             if (t.crc == fileChecksum && t.isDff == isDff) {
-                t.failed = true;
-                t.lastError = "server rejected (code 5)";
-                m_failedModels++;
+                t.url.clear();
+                t.urlError = "aborted by server (RPC 183 arg 0)";
+                t.urlErrorAbort = true;
+                break;
+            }
+        }
+        m_workCv.notify_all();
+        return;
+    }
+
+    if (arg == 5) {
+        // Unknown kind (was: permanent-fail "server rejected (code 5)").
+        // Treat as retryable so a live test can confirm what arg 5 really
+        // is. No in-band handling here.
+        FLog("dl: unknown ModelFile kind 5 for 0x%08X (%s), treating as retryable",
+             fileChecksum, isDff ? "dff" : "txd");
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (auto& t : m_tasks) {
+            if (t.crc == fileChecksum && t.isDff == isDff) {
+                t.url.clear();
+                t.urlError = "unknown ModelFile kind 5 (retryable)";
+                t.urlErrorAbort = false;
+                break;
+            }
+        }
+        m_workCv.notify_all();
+        return;
+    }
+
+    if (arg != 6) {
+        // Truly unknown arg: retryable, not permanent-fail.
+        FLog("dl: unknown ModelFile kind %u for 0x%08X (%s), treating as retryable",
+             static_cast<unsigned>(arg), fileChecksum, isDff ? "dff" : "txd");
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (auto& t : m_tasks) {
+            if (t.crc == fileChecksum && t.isDff == isDff) {
+                t.url.clear();
+                t.urlError = "unknown ModelFile kind (retryable)";
+                t.urlErrorAbort = false;
                 break;
             }
         }
@@ -874,7 +1066,6 @@ void DLManager::OnModelFile(RPCParameters* rpcParams) {
     }
 
     // Only HTTP transport is supported here
-    if (arg != 6) return;
     if (fileChecksum == 0) return;
 
     bs.Read(urlLen);
@@ -898,6 +1089,8 @@ void DLManager::OnModelFile(RPCParameters* rpcParams) {
         for (auto& t : m_tasks) {
             if (t.crc == fileChecksum && t.isDff == isDff) {
                 t.url = url;
+                t.urlError.clear();
+                t.urlErrorAbort = false;
                 break;
             }
         }
@@ -948,7 +1141,18 @@ void DLManager::WorkerLoop() {
             std::lock_guard<std::mutex> lock(m_mutex);
             for (auto& t : m_tasks) {
                 if (t.done || t.started || t.failed) continue;
+                // Retry backoff (RPC 183 arg 0/5/unknown): do not re-claim
+                // until the backoff tick has passed (wrap-safe compare).
+                if (t.retryNotBeforeTick != 0 &&
+                    static_cast<int32_t>(GetCurrentTick() - t.retryNotBeforeTick) < 0) {
+                    continue;
+                }
                 t.started = true;
+                // Fresh attempt: drop any stale server answer left over from
+                // a previous attempt. A late RPC 183 may still arrive and set
+                // it again, which the wait loop below will then honour.
+                t.urlError.clear();
+                t.urlErrorAbort = false;
                 pickedCrc = t.crc;
                 pickedIsDff = t.isDff;
                 pickedGeneration = t.generation;
@@ -980,6 +1184,8 @@ void DLManager::WorkerLoop() {
         bool fetchOk = false;
         std::string fetchError;
         uint64_t bytes = 0;
+        bool serverAborted = false;        // RPC 183 arg 0 woke the URL wait
+        bool serverAnsweredNoUrl = false;  // RPC 183 arg 5/unknown woke it
         try {
             // 2. Request the URL from the server (RPC 181/182) via the outbox —
             // but skip the round-trip when a previous attempt already cached it.
@@ -996,32 +1202,83 @@ void DLManager::WorkerLoop() {
                 RequestFileFromServer(pickedCrc, pickedIsDff);
             }
 
-            // 3. Wait (bounded) for RPC 183 to deliver the URL.
+            // 3. Wait (bounded) for RPC 183 to deliver the URL. The 10 s
+            // budget only runs once OUR request was actually sent: with a
+            // single in-flight URL slot (rank 4) a worker may wait its turn
+            // behind another file, and that queueing time must not burn its
+            // attempts. A server answer without a URL (RPC 183 arg 0/5 or an
+            // unknown kind) wakes the wait at once via t.urlError.
             std::string url;
             uint32_t expectedSize = 0;
             bool isDff = pickedIsDff;
-            for (uint32_t waited = 0; waited < DL_URL_WAIT_MS && !m_bShutdown.load(); waited += 25) {
+            uint32_t waitedForUrl = 0;
+            uint32_t waitedTotal = 0;  // liveness backstop, see below
+            for (;;) {
+                if (m_bShutdown.load()) break;
                 bool gotUrl = false;
+                bool taskFound = false;
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
                     for (auto& t : m_tasks) {
                         if (t.crc != pickedCrc || t.isDff != pickedIsDff) continue;
+                        taskFound = true;
                         if (!t.url.empty()) {
                             url = t.url;
                             expectedSize = t.size;
                             isDff = t.isDff;
                             gotUrl = true;
+                        } else if (!t.urlError.empty()) {
+                            fetchError = t.urlError;
+                            serverAborted = t.urlErrorAbort;
+                            serverAnsweredNoUrl = true;
                         }
                         break;
                     }
                 }
-                if (gotUrl) break;
+                // The model list was reset (RPC 180) while waiting: the task
+                // is gone, so stop waiting — the commit step skips it by
+                // generation. Without this the loop could spin forever when
+                // the request was never sent (no timeout is running then).
+                if (!taskFound) break;
+                if (gotUrl || serverAnsweredNoUrl) break;
+                bool requestSent = false;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    requestSent = (m_waitingForUrl &&
+                                   m_waitingUrlCrc == pickedCrc &&
+                                   m_waitingUrlIsDff == pickedIsDff);
+                }
+                if (requestSent) {
+                    waitedForUrl += 25;
+                    if (waitedForUrl >= DL_URL_WAIT_MS) break;
+                }
+                // Backstop: a request queued behind the single slot must not
+                // wait forever if the slot ever sticks (e.g. the game thread
+                // stops draining the outbox). 60 s is far above any healthy
+                // queueing time — one turn resolves in ~RTT or 10 s at most.
+                waitedTotal += 25;
+                if (waitedTotal >= DL_URL_WAIT_MS * 6) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
             }
 
-            if (url.empty()) {
+            if (url.empty() && !serverAnsweredNoUrl) {
+                // Genuine timeout: free the single URL-request slot if it is
+                // still ours, so the next file can be requested.
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (m_waitingForUrl && m_waitingUrlCrc == pickedCrc &&
+                        m_waitingUrlIsDff == pickedIsDff) {
+                        m_waitingForUrl = false;
+                    }
+                }
                 fetchError = "no url (RPC 183 timeout)";
-            } else {
+            }
+
+            // Only fetch when a URL actually arrived: a server answer without
+            // one (arg 0/5/unknown) goes straight to the commit step below
+            // with fetchError already set — never call FetchToFile with an
+            // empty URL.
+            if (!url.empty()) {
                 // 4. Fetch over HTTP(S). The guard keeps m_activeWorkers paired
                 // even if FetchToFile throws.
                 DLFileTask local;
@@ -1058,9 +1315,26 @@ void DLManager::WorkerLoop() {
                 if (fetchOk) {
                     t.done = true;
                     t.url.clear();
+                    t.urlError.clear();
+                    t.urlErrorAbort = false;
+                    t.retryNotBeforeTick = 0;
+                } else if (serverAborted) {
+                    // RPC 183 arg 0 (abort): the server cancelled this file.
+                    // Cancel the attempt and leave the task retryable with
+                    // backoff — never permanent-fail, and never burn an
+                    // attempt for the server's decision.
+                    t.started = false;
+                    t.url.clear();
+                    t.urlError.clear();
+                    t.urlErrorAbort = false;
+                    t.retryNotBeforeTick = GetCurrentTick() + DL_URL_RETRY_BACKOFF_MS;
+                    t.lastError = fetchError;
                 } else if (++t.attempts >= DL_MAX_ATTEMPTS) {
                     t.failed = true;
                     t.lastError = fetchError;
+                    t.urlError.clear();
+                    t.urlErrorAbort = false;
+                    t.retryNotBeforeTick = 0;
                     m_failedModels++;
                     char msg[192];
                     snprintf(msg, sizeof(msg), "Skipped %s (%s)",
@@ -1070,6 +1344,13 @@ void DLManager::WorkerLoop() {
                     t.started = false;
                     // t.url is never cleared on failure, so a retry keeps it
                     // and skips the RPC round-trip.
+                    t.urlError.clear();
+                    t.urlErrorAbort = false;
+                    // A server answer without a URL (arg 5 / unknown kind)
+                    // retries after a backoff instead of hammering the server.
+                    if (serverAnsweredNoUrl) {
+                        t.retryNotBeforeTick = GetCurrentTick() + DL_URL_RETRY_BACKOFF_MS;
+                    }
                     t.lastError = fetchError;
                 }
                 break;
@@ -1187,8 +1468,13 @@ static bool FetchViaJniHttps(const std::string& url, const std::string& destPath
 bool DLManager::FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::string& outError) {
     outBytes = 0;
 
+    // NAT/WSL fallback (rank 5): a server that hands out loopback or
+    // private-IP URLs gets them rewritten to the IP we are connected to.
+    // Applies to the direct URL and, below, to redirect targets as well.
+    const std::string url = RewriteDownloadUrl(task.url);
+
     ParsedUrl pu;
-    if (!ParseHttpUrl(task.url, pu)) {
+    if (!ParseHttpUrl(url, pu)) {
         outError = "bad url";
         return false;
     }
@@ -1207,7 +1493,7 @@ bool DLManager::FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::str
         snprintf(tempPath, sizeof(tempPath), "%s%08X.%d.temp",
                  GetCachePath().c_str(), task.crc, static_cast<int>(getpid()));
 
-        if (!FetchViaJniHttps(task.url, tempPath, hardCap, outError)) {
+        if (!FetchViaJniHttps(url, tempPath, hardCap, outError)) {
             unlink(tempPath);
             return false;
         }
@@ -1453,8 +1739,10 @@ bool DLManager::FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::str
         unlink(tempPath);
 
         if (!redirectTo.empty()) {
+            // Same host rewrite as the direct URL (rank 5).
+            const std::string rewrittenRedirect = RewriteDownloadUrl(redirectTo);
             ParsedUrl np;
-            if (!ParseHttpUrl(redirectTo, np)) {
+            if (!ParseHttpUrl(rewrittenRedirect, np)) {
                 outError = "redirect target unsupported";
                 return false;
             }
@@ -1462,7 +1750,7 @@ bool DLManager::FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::str
                 // Redirect target is HTTPS: delegate the remainder to the JNI
                 // downloader (same validation path as a direct HTTPS URL).
                 DLFileTask httpsTask = task;
-                httpsTask.url = redirectTo;
+                httpsTask.url = rewrittenRedirect;
                 return FetchToFile(httpsTask, outBytes, outError);
             }
             host = np.host; port = np.port; path = np.path;
@@ -1491,21 +1779,29 @@ void DLManager::ProcessRpcOutbox() {
     }
     if (!client) return;
 
-    for (int guard = 0; guard < DL_MAX_CONCURRENT; ++guard) {
-        std::pair<uint32_t, bool> item{0, false};
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (m_rpcOutbox.empty()) break;
-            item = m_rpcOutbox.front();
-            m_rpcOutbox.pop_front();
-        }
-
-        RakNet::BitStream bs;
-        bs.Write(item.first);
-        int rpcId = item.second ? RPC_RequestDff : RPC_RequestTxd;
-        client->RPC(&rpcId, &bs, HIGH_PRIORITY, RELIABLE_ORDERED, 0, false,
-                    UNASSIGNED_NETWORK_ID, nullptr);
+    // Single URL-request slot: the server keeps one requested-file slot per
+    // player, so only one RPC 181/182 may be outstanding at a time. Further
+    // requests stay queued until the matching RPC 183 arrives (cleared in
+    // OnModelFile) or the waiting worker times out (cleared in WorkerLoop).
+    // The 5 download workers are untouched — only the URL-request step is
+    // serialised; HTTP fetching itself stays parallel.
+    std::pair<uint32_t, bool> item{0, false};
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_waitingForUrl) return;
+        if (m_rpcOutbox.empty()) return;
+        item = m_rpcOutbox.front();
+        m_rpcOutbox.pop_front();
+        m_waitingForUrl = true;
+        m_waitingUrlCrc = item.first;
+        m_waitingUrlIsDff = item.second;
     }
+
+    RakNet::BitStream bs;
+    bs.Write(item.first);
+    int rpcId = item.second ? RPC_RequestDff : RPC_RequestTxd;
+    client->RPC(&rpcId, &bs, HIGH_PRIORITY, RELIABLE_ORDERED, 0, false,
+                UNASSIGNED_NETWORK_ID, nullptr);
 }
 
 void DLManager::ProcessTick() {
@@ -1639,6 +1935,9 @@ void DLManager::RequestRetryFailed() {
             t.failed = false;
             t.started = false;
             t.attempts = 0;
+            t.urlError.clear();
+            t.urlErrorAbort = false;
+            t.retryNotBeforeTick = 0;
             t.lastError.clear();
             ++rearmed;
         }
