@@ -94,6 +94,16 @@ static uint32_t GetCurrentTick() {
         std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
 }
 
+// Adaptive concurrency limit (rank 3, mirrors B's
+// ArtworkManifest::effectiveConcurrencyLimit): after consecutive
+// network-throttle errors the pool shrinks DL_MAX_CONCURRENT -> 2 -> 1 so
+// a struggling server/link is not hammered by 5 parallel transfers.
+static size_t DLMaxConcurrentDownloads(uint32_t consecutiveNetErrors) noexcept {
+    if (consecutiveNetErrors >= 4u) return 1u;
+    if (consecutiveNetErrors >= 2u) return 2u;
+    return DL_MAX_CONCURRENT;
+}
+
 // DFF and TXD CRCs live in independent namespaces (audit A2): key tasks on both.
 static inline uint64_t TaskKey(uint32_t crc, bool isDff) {
     return (static_cast<uint64_t>(crc) << 1) | (isDff ? 1u : 0u);
@@ -388,6 +398,7 @@ void DLManager::Reset() {
     m_bManifestComplete = false;
     m_bShutdown = false;
     m_activeWorkers = 0;
+    m_consecutiveNetErrors = 0;
     m_totalModels = 0;
     m_downloadedModels = 0;
     m_failedModels = 0;
@@ -465,6 +476,8 @@ void DLManager::ResetModelList() {
         m_bReportedNoManifest = false;
         m_rpc183DumpCount = 0;
         m_lastActivity.clear();
+        // Fresh list, fresh throttle streak (rank 3).
+        m_consecutiveNetErrors = 0;
     }
     m_workCv.notify_all();
     FLog("dl: model list reset by server (RPC 180)");
@@ -1139,24 +1152,38 @@ void DLManager::WorkerLoop() {
         uint32_t pickedGeneration = 0;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            for (auto& t : m_tasks) {
-                if (t.done || t.started || t.failed) continue;
-                // Retry backoff (RPC 183 arg 0/5/unknown): do not re-claim
-                // until the backoff tick has passed (wrap-safe compare).
-                if (t.retryNotBeforeTick != 0 &&
-                    static_cast<int32_t>(GetCurrentTick() - t.retryNotBeforeTick) < 0) {
-                    continue;
+            // Adaptive concurrency (rank 3): when consecutive network
+            // errors piled up, fewer workers may hold a file at once
+            // (5 -> 2 -> 1). "In flight" counts every claimed but
+            // unfinished task — URL-waiting and fetching alike, exactly
+            // like B's m_downloadingCount. A throttled worker simply
+            // falls through to the wait path below (pickedCrc stays 0);
+            // the in-flight worker's bounded waits guarantee progress,
+            // so this can never deadlock the pool.
+            size_t inFlight = 0;
+            for (const auto& t : m_tasks) {
+                if (t.started && !t.done && !t.failed) ++inFlight;
+            }
+            if (inFlight < DLMaxConcurrentDownloads(m_consecutiveNetErrors)) {
+                for (auto& t : m_tasks) {
+                    if (t.done || t.started || t.failed) continue;
+                    // Retry backoff (RPC 183 arg 0/5/unknown): do not re-claim
+                    // until the backoff tick has passed (wrap-safe compare).
+                    if (t.retryNotBeforeTick != 0 &&
+                        static_cast<int32_t>(GetCurrentTick() - t.retryNotBeforeTick) < 0) {
+                        continue;
+                    }
+                    t.started = true;
+                    // Fresh attempt: drop any stale server answer left over from
+                    // a previous attempt. A late RPC 183 may still arrive and set
+                    // it again, which the wait loop below will then honour.
+                    t.urlError.clear();
+                    t.urlErrorAbort = false;
+                    pickedCrc = t.crc;
+                    pickedIsDff = t.isDff;
+                    pickedGeneration = t.generation;
+                    break;
                 }
-                t.started = true;
-                // Fresh attempt: drop any stale server answer left over from
-                // a previous attempt. A late RPC 183 may still arrive and set
-                // it again, which the wait loop below will then honour.
-                t.urlError.clear();
-                t.urlErrorAbort = false;
-                pickedCrc = t.crc;
-                pickedIsDff = t.isDff;
-                pickedGeneration = t.generation;
-                break;
             }
         }
 
@@ -1186,6 +1213,8 @@ void DLManager::WorkerLoop() {
         uint64_t bytes = 0;
         bool serverAborted = false;        // RPC 183 arg 0 woke the URL wait
         bool serverAnsweredNoUrl = false;  // RPC 183 arg 5/unknown woke it
+        DLFailureKind fetchKind{DLFailureKind::None}; // typed kind of the fetch attempt (rank 3);
+                                                      // None when no fetch ran (arg 5/unknown)
         try {
             // 2. Request the URL from the server (RPC 181/182) via the outbox —
             // but skip the round-trip when a previous attempt already cached it.
@@ -1272,6 +1301,7 @@ void DLManager::WorkerLoop() {
                     }
                 }
                 fetchError = "no url (RPC 183 timeout)";
+                fetchKind = DLFailureKind::TransientNet;
             }
 
             // Only fetch when a URL actually arrived: a server answer without
@@ -1288,7 +1318,7 @@ void DLManager::WorkerLoop() {
                 local.url = url;
 
                 ActiveWorkerGuard activeGuard(m_activeWorkers);
-                fetchOk = FetchToFile(local, bytes, fetchError);
+                fetchOk = FetchToFile(local, bytes, fetchError, fetchKind);
                 m_totalBytesRx += bytes;
             }
         } catch (const std::exception& e) {
@@ -1318,6 +1348,8 @@ void DLManager::WorkerLoop() {
                     t.urlError.clear();
                     t.urlErrorAbort = false;
                     t.retryNotBeforeTick = 0;
+                    // Any success clears the throttle streak (rank 3, mirrors B).
+                    m_consecutiveNetErrors = 0;
                 } else if (serverAborted) {
                     // RPC 183 arg 0 (abort): the server cancelled this file.
                     // Cancel the attempt and leave the task retryable with
@@ -1329,29 +1361,65 @@ void DLManager::WorkerLoop() {
                     t.urlErrorAbort = false;
                     t.retryNotBeforeTick = GetCurrentTick() + DL_URL_RETRY_BACKOFF_MS;
                     t.lastError = fetchError;
-                } else if (++t.attempts >= DL_MAX_ATTEMPTS) {
-                    t.failed = true;
-                    t.lastError = fetchError;
-                    t.urlError.clear();
-                    t.urlErrorAbort = false;
-                    t.retryNotBeforeTick = 0;
-                    m_failedModels++;
-                    char msg[192];
-                    snprintf(msg, sizeof(msg), "Skipped %s (%s)",
-                             t.hexName.c_str(), fetchError.c_str());
-                    skipLog = msg;
                 } else {
-                    t.started = false;
-                    // t.url is never cleared on failure, so a retry keeps it
-                    // and skips the RPC round-trip.
-                    t.urlError.clear();
-                    t.urlErrorAbort = false;
-                    // A server answer without a URL (arg 5 / unknown kind)
-                    // retries after a backoff instead of hammering the server.
-                    if (serverAnsweredNoUrl) {
-                        t.retryNotBeforeTick = GetCurrentTick() + DL_URL_RETRY_BACKOFF_MS;
+                    // Rank 3: typed failure handling. fetchKind is None when
+                    // no fetch ran (RPC 183 arg 5/unknown) — those keep the
+                    // batch-1 retry path below; a real kind comes from
+                    // FetchToFile or the URL timeout.
+                    if (DLIsNetworkThrottleError(fetchKind) && m_consecutiveNetErrors < 16u) {
+                        ++m_consecutiveNetErrors;
                     }
-                    t.lastError = fetchError;
+                    // Label the class on the surfaced error so a live test
+                    // can tell permanent vs retryable apart at a glance.
+                    std::string decoratedError = fetchError;
+                    if (fetchKind != DLFailureKind::None) {
+                        decoratedError += DLIsRetryableFailure(fetchKind)
+                            ? " [retryable]" : " [permanent]";
+                    }
+                    if (fetchKind != DLFailureKind::None &&
+                        !DLIsRetryableFailure(fetchKind)) {
+                        // Permanent failure (HTTP 4xx, unsafe URL): fail
+                        // fast — never burn the remaining attempts on a file
+                        // the server will never serve.
+                        t.failed = true;
+                        t.lastError = decoratedError;
+                        t.urlError.clear();
+                        t.urlErrorAbort = false;
+                        t.retryNotBeforeTick = 0;
+                        m_failedModels++;
+                        char msg[192];
+                        snprintf(msg, sizeof(msg), "Skipped %s (%s)",
+                                 t.hexName.c_str(), decoratedError.c_str());
+                        skipLog = msg;
+                    } else if (++t.attempts >= DL_MAX_ATTEMPTS) {
+                        t.failed = true;
+                        t.lastError = decoratedError;
+                        t.urlError.clear();
+                        t.urlErrorAbort = false;
+                        t.retryNotBeforeTick = 0;
+                        m_failedModels++;
+                        char msg[192];
+                        snprintf(msg, sizeof(msg), "Skipped %s (%s)",
+                                 t.hexName.c_str(), decoratedError.c_str());
+                        skipLog = msg;
+                    } else {
+                        t.started = false;
+                        // t.url is never cleared on failure, so a retry keeps it
+                        // and skips the RPC round-trip.
+                        t.urlError.clear();
+                        t.urlErrorAbort = false;
+                        // A server answer without a URL (arg 5 / unknown kind)
+                        // retries after a backoff instead of hammering the server.
+                        if (serverAnsweredNoUrl) {
+                            t.retryNotBeforeTick = GetCurrentTick() + DL_URL_RETRY_BACKOFF_MS;
+                        } else {
+                            // Fetch failure: exponential backoff by the attempt
+                            // just burned (rank 3, mirrors B retryBackoffMs).
+                            t.retryNotBeforeTick = GetCurrentTick() +
+                                DLRetryBackoffMs(static_cast<uint8_t>(t.attempts));
+                        }
+                        t.lastError = decoratedError;
+                    }
                 }
                 break;
             }
@@ -1403,8 +1471,12 @@ void DLManager_InitJniCache(JNIEnv* env) {
 // with a pending exception aborts the VM — that was the download crash.
 // Returns true and leaves a complete file at destPath on success.
 // ---------------------------------------------------------------------------
+// outCode reports the raw DLHttpClient result (0 ok, -1 generic I/O,
+// -100 size cap, -(http status) for non-2xx) so the caller can classify
+// the failure without parsing the error string (rank 3).
 static bool FetchViaJniHttps(const std::string& url, const std::string& destPath,
-                             uint64_t maxBytes, std::string& outError) {
+                             uint64_t maxBytes, std::string& outError, int& outCode) {
+    outCode = -1;
     if (!javaVM) {
         outError = "jni: no JVM";
         return false;
@@ -1440,7 +1512,9 @@ static bool FetchViaJniHttps(const std::string& url, const std::string& destPath
             outError = "jni: exception in downloadFile";
         } else if (result == 0) {
             ok = true;
+            outCode = 0;
         } else {
+            outCode = static_cast<int>(result);
             char e[64];
             snprintf(e, sizeof(e), "jni: download failed (%d)", static_cast<int>(result));
             outError = e;
@@ -1459,14 +1533,141 @@ static bool FetchViaJniHttps(const std::string& url, const std::string& destPath
 }
 
 // ---------------------------------------------------------------------------
+// Chunked transfer-encoding decoder (rank 6, RFC 9112 §7.1). The native
+// HTTP client used to reject chunked responses outright, which broke every
+// file served by nginx/Cloudflare or open.mp's built-in server in chunked
+// mode. The decoder is a small push state machine: recv() buffers are fed
+// in, decoded body bytes are written straight to the temp file, and the
+// hardCap of the outer loop still applies to DECODED bytes. Chunk-size
+// lines and trailers may straddle recv() boundaries, so all unconsumed
+// input is kept in m_pending until a full line / chunk is available.
+// Trailers are consumed and ignored.
+// ---------------------------------------------------------------------------
+struct DLChunkedDecoder {
+    enum State : uint8_t { kSizeLine, kData, kDataCrlf, kTrailer, kDone };
+
+    State       state{kSizeLine};
+    uint64_t    chunkRemaining{0};
+    std::string pending;   // raw bytes not yet consumed
+
+    bool isDone() const { return state == kDone; }
+
+    // Feed raw bytes; writes decoded body to outFp and counts DECODED bytes
+    // in totalWritten (hardCap enforced here). False + outError on protocol
+    // error. True when all input was consumed or more input is needed.
+    // outKind is only overridden for "size cap" (SizeMismatch); every other
+    // decoder failure keeps the caller's default (TransientNet).
+    bool feed(const char* data, size_t len, FILE* outFp, uint64_t& totalWritten,
+              uint64_t hardCap, std::string& outError, DLFailureKind& outKind) {
+        if (len > 0) pending.append(data, len);
+        for (;;) {
+            if (state == kSizeLine || state == kTrailer) {
+                size_t crlf = pending.find("\r\n");
+                if (crlf == std::string::npos) {
+                    // A line longer than the whole header cap cannot be a
+                    // legal chunk-size/trailer line — fail instead of
+                    // buffering unboundedly.
+                    if (pending.size() > DL_MAX_HTTP_HEADER) {
+                        outError = "chunked: line too long";
+                        return false;
+                    }
+                    return true; // need more data
+                }
+                std::string line = pending.substr(0, crlf);
+                pending.erase(0, crlf + 2);
+                if (state == kTrailer) {
+                    if (line.empty()) { state = kDone; return true; }
+                    continue; // trailer header: ignored, read the next line
+                }
+                // Chunk-size line: hex size, optional extensions after ';'.
+                size_t semi = line.find(';');
+                std::string sizePart = (semi == std::string::npos)
+                    ? line : line.substr(0, semi);
+                // Tolerate trailing whitespace ("1a ").
+                while (!sizePart.empty() &&
+                       (sizePart.back() == ' ' || sizePart.back() == '\t')) {
+                    sizePart.pop_back();
+                }
+                if (sizePart.empty()) { outError = "chunked: bad size"; return false; }
+                uint64_t size = 0;
+                for (char ch : sizePart) {
+                    int v;
+                    if (ch >= '0' && ch <= '9') v = ch - '0';
+                    else if (ch >= 'a' && ch <= 'f') v = ch - 'a' + 10;
+                    else if (ch >= 'A' && ch <= 'F') v = ch - 'A' + 10;
+                    else { outError = "chunked: bad size"; return false; }
+                    // Reject absurd sizes instead of wrapping uint64_t.
+                    if (size > (UINT64_MAX - 15u) / 16u) {
+                        outError = "chunked: bad size";
+                        return false;
+                    }
+                    size = size * 16u + static_cast<uint64_t>(v);
+                }
+                chunkRemaining = size;
+                state = (size == 0) ? kTrailer : kData;
+                continue;
+            }
+            if (state == kData) {
+                if (pending.empty()) return true; // need more data
+                size_t take = static_cast<size_t>(
+                    std::min<uint64_t>(pending.size(), chunkRemaining));
+                if (fwrite(pending.data(), 1, take, outFp) != take) {
+                    outError = "disk write";
+                    return false;
+                }
+                totalWritten += take;
+                if (totalWritten > hardCap) {
+                    outError = "size cap";
+                    outKind = DLFailureKind::SizeMismatch;
+                    return false;
+                }
+                pending.erase(0, take);
+                chunkRemaining -= take;
+                if (chunkRemaining == 0) state = kDataCrlf;
+                continue;
+            }
+            if (state == kDataCrlf) {
+                if (pending.size() < 2) return true; // CRLF split across recv()
+                if (pending[0] != '\r' || pending[1] != '\n') {
+                    outError = "chunked: bad chunk ending";
+                    return false;
+                }
+                pending.erase(0, 2);
+                state = kSizeLine;
+                continue;
+            }
+            return true; // kDone: ignore any further bytes
+        }
+    }
+};
+
+// Classify a DLHttpClient result code (rank 3): 0 ok, -1 generic I/O,
+// -100 size cap, -(http status) for non-2xx.
+static DLFailureKind DLClassifyJniCode(int code) noexcept {
+    if (code == -100) return DLFailureKind::SizeMismatch;
+    if (code < 0) {
+        const int status = -code;
+        if (status == 408 || status == 429 || status >= 500) {
+            return DLFailureKind::HttpServerError;
+        }
+        if (status >= 400) return DLFailureKind::HttpClientError;
+    }
+    return DLFailureKind::TransientNet;
+}
+
+// ---------------------------------------------------------------------------
 // HTTP GET hardening: full request write, header cap, redirect following,
-// 2xx-only, chunked/encoding rejection, stall-based timeout, size cap,
+// 2xx-only, chunked decoding (rank 6), stall-based timeout, size cap,
 // fsync-then-atomic-rename. Plain-HTTP only: https:// URLs are delegated to
 // Android's HttpURLConnection via JNI (FetchViaJniHttps) at the top of
 // FetchToFile, which uses the system TLS stack with full cert validation.
 // ---------------------------------------------------------------------------
-bool DLManager::FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::string& outError) {
+bool DLManager::FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::string& outError,
+                            DLFailureKind& outKind) {
     outBytes = 0;
+    // Default kind: most failures are transient network errors. The
+    // permanent / content kinds below override at their own sites.
+    outKind = DLFailureKind::TransientNet;
 
     // NAT/WSL fallback (rank 5): a server that hands out loopback or
     // private-IP URLs gets them rewritten to the IP we are connected to.
@@ -1476,6 +1677,7 @@ bool DLManager::FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::str
     ParsedUrl pu;
     if (!ParseHttpUrl(url, pu)) {
         outError = "bad url";
+        outKind = DLFailureKind::UnsafeUrl;
         return false;
     }
 
@@ -1493,13 +1695,16 @@ bool DLManager::FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::str
         snprintf(tempPath, sizeof(tempPath), "%s%08X.%d.temp",
                  GetCachePath().c_str(), task.crc, static_cast<int>(getpid()));
 
-        if (!FetchViaJniHttps(url, tempPath, hardCap, outError)) {
+        int jniCode = -1;
+        if (!FetchViaJniHttps(url, tempPath, hardCap, outError, jniCode)) {
             unlink(tempPath);
+            outKind = DLClassifyJniCode(jniCode);
             return false;
         }
         if (CalculateFileCRC32(tempPath) != task.crc) {
             unlink(tempPath);
             outError = "crc mismatch";
+            outKind = DLFailureKind::CrcMismatch;
             return false;
         }
         if (task.size > 0) {
@@ -1508,6 +1713,7 @@ bool DLManager::FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::str
                 static_cast<uint32_t>(st.st_size) != task.size) {
                 unlink(tempPath);
                 outError = "size mismatch";
+                outKind = DLFailureKind::SizeMismatch;
                 return false;
             }
         }
@@ -1613,6 +1819,9 @@ bool DLManager::FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::str
         int  statusCode = 0;
         std::string redirectTo;
         bool fatal = false;
+        // Chunked decoding state (rank 6): set once the headers arrive.
+        bool isChunked = false;
+        DLChunkedDecoder chunked;
         uint32_t lastProgress = GetCurrentTick();
 
         char buf[16384];
@@ -1652,7 +1861,10 @@ bool DLManager::FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::str
                 size_t sp = headerBuf.find(' ');
                 if (sp != std::string::npos) statusCode = atoi(headerBuf.c_str() + sp + 1);
 
-                std::string lower = headerBuf;
+                // Lowercased headers only (never body bytes): the header
+                // section ends at headerEnd, and a body could contain a
+                // "transfer-encoding:" / "location:" lookalike.
+                std::string lower = headerBuf.substr(0, headerEnd);
                 std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
 
                 // Redirects (audit B6): follow Location, or fail with a reason.
@@ -1664,39 +1876,97 @@ bool DLManager::FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::str
                         size_t ve = headerBuf.find("\r\n", vs);
                         if (ve != std::string::npos) redirectTo = headerBuf.substr(vs, ve - vs);
                     }
-                    if (redirectTo.empty()) outError = "redirect without location";
+                    if (redirectTo.empty()) {
+                        outError = "redirect without location";
+                        outKind = DLFailureKind::UnsafeUrl;
+                    }
                     break;
                 }
 
                 if (statusCode < 200 || statusCode >= 300) {
                     char e[64];
                     snprintf(e, sizeof(e), "http %d", statusCode);
-                    outError = e; fatal = true; break;
+                    outError = e; fatal = true;
+                    // Rank 3: 5xx/408/429 are retryable, other 4xx permanent.
+                    if (statusCode == 408 || statusCode == 429 || statusCode >= 500) {
+                        outKind = DLFailureKind::HttpServerError;
+                    } else if (statusCode >= 400) {
+                        outKind = DLFailureKind::HttpClientError;
+                    }
+                    break;
                 }
                 httpOk = true;
 
-                // Reject transfer encodings we cannot decode (audit B5).
-                if (lower.find("transfer-encoding: chunked") != std::string::npos) {
-                    outError = "chunked encoding"; fatal = true; break;
+                // Transfer-Encoding (rank 6): a "chunked" token means the
+                // body goes through DLChunkedDecoder instead of being
+                // written raw. The value is tokenised (comma/space
+                // separated) so "gzip, chunked" and "chunked" both match,
+                // unlike the old substring check. Any other encoding keeps
+                // the old raw passthrough (the CRC check catches garbage).
+                {
+                    size_t te = lower.find("transfer-encoding:");
+                    if (te != std::string::npos) {
+                        size_t vs = te + strlen("transfer-encoding:");
+                        size_t ve = lower.find("\r\n", vs);
+                        std::string teVal = lower.substr(
+                            vs, (ve == std::string::npos) ? std::string::npos : ve - vs);
+                        size_t pos = 0;
+                        while (pos < teVal.size()) {
+                            size_t tokEnd = teVal.find_first_of(", \t", pos);
+                            std::string tok = teVal.substr(
+                                pos, (tokEnd == std::string::npos) ? std::string::npos : tokEnd - pos);
+                            if (tok == "chunked") { isChunked = true; break; }
+                            if (tokEnd == std::string::npos) break;
+                            pos = tokEnd + 1;
+                        }
+                    }
                 }
 
                 inBody = true;
                 const char* bodyStart = headerBuf.data() + headerEnd + 4;
                 size_t bodyLen = headerBuf.size() - (headerEnd + 4);
                 if (bodyLen > 0) {
-                    if (fwrite(bodyStart, 1, bodyLen, outFp) != bodyLen) {
-                        outError = "disk write"; fatal = true; break;
+                    if (isChunked) {
+                        if (!chunked.feed(bodyStart, bodyLen, outFp, totalWritten,
+                                          hardCap, outError, outKind)) {
+                            fatal = true; break;
+                        }
+                        // The whole chunked body may already be in this
+                        // recv buffer: stop here instead of waiting for EOF
+                        // (which the stall timer would otherwise punish).
+                        if (chunked.isDone()) break;
+                    } else {
+                        if (fwrite(bodyStart, 1, bodyLen, outFp) != bodyLen) {
+                            outError = "disk write"; fatal = true; break;
+                        }
+                        totalWritten += bodyLen;
+                        if (totalWritten > hardCap) { outError = "size cap"; outKind = DLFailureKind::SizeMismatch; fatal = true; break; } // B3
                     }
-                    totalWritten += bodyLen;
-                    if (totalWritten > hardCap) { outError = "size cap"; fatal = true; break; } // B3
                 }
             } else {
-                if (fwrite(buf, 1, static_cast<size_t>(n), outFp) != static_cast<size_t>(n)) {
-                    outError = "disk write"; fatal = true; break;
+                if (isChunked) {
+                    if (!chunked.feed(buf, static_cast<size_t>(n), outFp, totalWritten,
+                                      hardCap, outError, outKind)) {
+                        fatal = true; break;
+                    }
+                    if (chunked.isDone()) break;
+                } else {
+                    if (fwrite(buf, 1, static_cast<size_t>(n), outFp) != static_cast<size_t>(n)) {
+                        outError = "disk write"; fatal = true; break;
+                    }
+                    totalWritten += static_cast<uint64_t>(n);
+                    if (totalWritten > hardCap) { outError = "size cap"; outKind = DLFailureKind::SizeMismatch; fatal = true; break; }
                 }
-                totalWritten += static_cast<uint64_t>(n);
-                if (totalWritten > hardCap) { outError = "size cap"; fatal = true; break; }
             }
+        }
+
+        // Chunked truncation (rank 6): EOF before the terminal 0-length
+        // chunk means the body is incomplete — fail here instead of letting
+        // the CRC check below misreport it as corruption.
+        if (!fatal && isChunked && !chunked.isDone()) {
+            outError = "chunked: truncated";
+            outKind = DLFailureKind::SizeMismatch;
+            fatal = true;
         }
 
         // Durability before the atomic rename (audit B10).
@@ -1715,6 +1985,7 @@ bool DLManager::FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::str
             if (CalculateFileCRC32(tempPath) != task.crc) {
                 unlink(tempPath);
                 outError = "crc mismatch";
+                outKind = DLFailureKind::CrcMismatch;
                 return false;
             }
             if (task.size > 0) {
@@ -1723,6 +1994,7 @@ bool DLManager::FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::str
                     static_cast<uint32_t>(st.st_size) != task.size) {
                     unlink(tempPath);
                     outError = "size mismatch";
+                    outKind = DLFailureKind::SizeMismatch;
                     return false;
                 }
             }
@@ -1744,6 +2016,7 @@ bool DLManager::FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::str
             ParsedUrl np;
             if (!ParseHttpUrl(rewrittenRedirect, np)) {
                 outError = "redirect target unsupported";
+                outKind = DLFailureKind::UnsafeUrl;
                 return false;
             }
             if (np.isHttps) {
@@ -1751,7 +2024,7 @@ bool DLManager::FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::str
                 // downloader (same validation path as a direct HTTPS URL).
                 DLFileTask httpsTask = task;
                 httpsTask.url = rewrittenRedirect;
-                return FetchToFile(httpsTask, outBytes, outError);
+                return FetchToFile(httpsTask, outBytes, outError, outKind);
             }
             host = np.host; port = np.port; path = np.path;
             totalWritten = 0;
@@ -1947,6 +2220,10 @@ void DLManager::RequestRetryFailed() {
             m_bFinishSent = false;
             m_bDownloadFinished = false;
             m_finishTime = 0;
+            // A user-initiated retry implies conditions may have changed:
+            // lift the adaptive throttle so the retry pass runs at full
+            // concurrency again (rank 3).
+            m_consecutiveNetErrors = 0;
         }
     }
     if (rearmed > 0) {

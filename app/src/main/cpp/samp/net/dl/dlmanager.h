@@ -37,6 +37,55 @@ static const uint32_t DL_CONNECT_TIMEOUT_MS= 8000;
 static const uint32_t DL_URL_WAIT_MS       = 10000; // wait for RPC 183 after request
 static const uint32_t DL_URL_RETRY_BACKOFF_MS = 2000; // re-claim delay after RPC 183 arg 0/5/unknown
 static const int      DL_MAX_ATTEMPTS      = 4;
+
+// ---- Failure taxonomy (rank 3, mirrors samp-mobile ArtworkCore
+// DownloadFailureKind / isRetryableFailure) ---------------------------------
+// Typed contract shared by FetchToFile and WorkerLoop: the commit step
+// decides retry vs fail-fast from the KIND, never from the error string.
+// Retryable: TransientNet, HttpServerError, SizeMismatch, CrcMismatch.
+// Permanent (fail fast, never burn attempts): HttpClientError, UnsafeUrl.
+// InvalidFormat / BudgetExceeded / Unsupported / Cancelled exist for
+// contract completeness (B's full enum); the fetch path does not produce
+// them today — format validation lives in RegisterCustomModels.
+enum class DLFailureKind : uint8_t {
+    None = 0,
+    TransientNet = 1,    // socket/DNS/timeout/IO reset (retryable)
+    HttpServerError = 2, // HTTP 5xx, 408, 429 (retryable)
+    HttpClientError = 3, // HTTP 400/401/403/404/410 etc. (permanent)
+    UnsafeUrl = 4,       // bad URL / redirect policy violation (permanent)
+    SizeMismatch = 5,    // truncated / mismatched byte length (retryable)
+    CrcMismatch = 6,     // corrupted transfer / CRC32 mismatch (retryable)
+    InvalidFormat = 7,   // DFF/TXD structural validation failed (permanent)
+    Cancelled = 8,       // superseded by a newer session generation (ignored)
+    BudgetExceeded = 9,  // decoded memory cap exceeded (permanent)
+    Unsupported = 10,    // unsupported protocol mode (permanent)
+};
+
+constexpr bool DLIsRetryableFailure(DLFailureKind kind) noexcept {
+    return kind == DLFailureKind::TransientNet
+        || kind == DLFailureKind::HttpServerError
+        || kind == DLFailureKind::SizeMismatch
+        || kind == DLFailureKind::CrcMismatch;
+}
+
+// Network-throttle errors: the ones that shrink the adaptive concurrency
+// limit (mirrors B's isNetworkThrottleError).
+constexpr bool DLIsNetworkThrottleError(DLFailureKind kind) noexcept {
+    return kind == DLFailureKind::TransientNet
+        || kind == DLFailureKind::HttpServerError;
+}
+
+// Exponential backoff per attempt just burned (mirrors B retryBackoffMs):
+// 1st -> 1.5 s, 2nd -> 3 s, 3rd -> 6 s, 4th -> 12 s, 5th+ -> 20 s.
+constexpr uint32_t DLRetryBackoffMs(uint8_t retryCount) noexcept {
+    switch (retryCount) {
+        case 1:  return 1500u;
+        case 2:  return 3000u;
+        case 3:  return 6000u;
+        case 4:  return 12000u;
+        default: return 20000u;
+    }
+}
 static const int16_t  DL_VIRT_MIN          = 18631; // safe internal CModelInfo range
 static const int16_t  DL_VIRT_MAX          = 19999;
 
@@ -162,8 +211,10 @@ private:
 
     // --- HTTP worker side (runs on DL_MAX_CONCURRENT detached threads) ---
     void WorkerLoop();
-    // Returns true and fills outBytes on success. On failure sets outError.
-    bool FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::string& outError);
+    // Returns true and fills outBytes on success. On failure sets outError
+    // and outKind (typed failure taxonomy — see DLFailureKind).
+    bool FetchToFile(const DLFileTask& task, uint64_t& outBytes, std::string& outError,
+                     DLFailureKind& outKind);
     // URL host rewrite (samp-mobile ArtworkCore): loopback / private-IP hosts
     // in a download URL are rewritten to the connected server's IP.
     std::string RewriteDownloadUrl(const std::string& url);
@@ -224,6 +275,11 @@ private:
     std::vector<std::thread> m_workers;
     std::atomic<bool> m_bShutdown{false};
     std::atomic<int> m_activeWorkers{0};
+    // Adaptive concurrency (rank 3, mirrors B's m_consecutiveNetErrors /
+    // effectiveConcurrencyLimit): consecutive network-throttle failures
+    // shrink the claim limit 5 -> 2 -> 1; any success resets it to 0.
+    // Guarded by m_mutex (read in the claim loop, written in the commit).
+    uint32_t m_consecutiveNetErrors{0};
 
     // chat marshal (worker/raknet -> game thread UI)
     mutable std::mutex m_chatMutex;
