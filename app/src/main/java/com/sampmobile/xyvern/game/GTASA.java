@@ -38,6 +38,7 @@ public class GTASA extends WarMedia {
         System.loadLibrary("GTASA");
         System.loadLibrary("bass");
         System.loadLibrary("bass_ssl");
+        System.loadLibrary("samp");
     }
 
     public static void staticEnterSocialClub()
